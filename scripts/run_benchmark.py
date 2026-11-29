@@ -24,20 +24,27 @@ SUMMARY_SQL = """
     SELECT query_id, variant,
            count(*) FILTER (WHERE status = 'success') AS iterations,
            count(*) FILTER (WHERE status = 'timeout') AS timeouts,
-           min(exec_ms) FILTER (WHERE status = 'success') AS min_ms,
+           percentile_cont(0.5) WITHIN GROUP (ORDER BY planning_ms)
+             FILTER (WHERE status = 'success') AS planning_p50_ms,
+           percentile_cont(0.75) WITHIN GROUP (ORDER BY planning_ms)
+             FILTER (WHERE status = 'success')
+             - percentile_cont(0.25) WITHIN GROUP (ORDER BY planning_ms)
+             FILTER (WHERE status = 'success') AS planning_iqr_ms,
            percentile_cont(0.5) WITHIN GROUP (ORDER BY exec_ms)
-             FILTER (WHERE status = 'success') AS p50,
+             FILTER (WHERE status = 'success') AS execution_p50_ms,
            percentile_cont(0.75) WITHIN GROUP (ORDER BY exec_ms)
              FILTER (WHERE status = 'success')
              - percentile_cont(0.25) WITHIN GROUP (ORDER BY exec_ms)
-             FILTER (WHERE status = 'success') AS iqr_ms,
+             FILTER (WHERE status = 'success') AS execution_iqr_ms,
            max(actual_rows) AS matches,
            mode() WITHIN GROUP (ORDER BY scan_type) AS scan_type,
            string_agg(DISTINCT index_name, ', ') FILTER (WHERE index_name IS NOT NULL) AS index_name,
+           max(shared_hit) AS max_shared_hit,
            max(shared_read) AS max_shared_read,
-           max(candidates) AS max_candidates,
+           max(index_relpages) AS index_relpages,
            max(rows_removed_by_recheck) AS max_rows_removed_by_recheck,
-           max(lossy_heap_blocks) AS max_lossy_heap_blocks
+           max(lossy_heap_blocks) AS max_lossy_heap_blocks,
+           mode() WITHIN GROUP (ORDER BY plan_shape) AS plan_shape
     FROM bench.run_results
     WHERE run_id = %s
     GROUP BY query_id, variant
@@ -105,9 +112,70 @@ def explain(cursor: psycopg.Cursor[Any], smarts: str) -> dict[str, Any]:
     return result[0]
 
 
+def explain_similarity(
+    cursor: psycopg.Cursor[Any], smiles: str, result_limit: int
+) -> dict[str, Any]:
+    cursor.execute(
+        f"""
+        EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+        SELECT mol_id
+        FROM molecules AS m
+        ORDER BY m.fingerprint <%%>
+                  morganbv_fp(mol_from_smiles(%s::cstring))
+        LIMIT {int(result_limit)}
+        """,
+        (smiles,),
+    )
+    result = cursor.fetchone()[0]
+    return result[0]
+
+
+def explain_similarity_with_timeout(
+    cursor: psycopg.Cursor[Any],
+    smiles: str,
+    result_limit: int,
+    timeout_ms: int,
+) -> dict[str, Any]:
+    cursor.execute("BEGIN")
+    cursor.execute(
+        "SELECT set_config('statement_timeout', %s, true)",
+        (f"{timeout_ms}ms",),
+    )
+    try:
+        document = explain_similarity(cursor, smiles, result_limit)
+    except psycopg.errors.QueryCanceled:
+        cursor.execute("ROLLBACK")
+        raise
+    cursor.execute("COMMIT")
+    return document
+
+
+def similarity_top10(
+    cursor: psycopg.Cursor[Any], smiles: str, result_limit: int
+) -> list[tuple[int, float]]:
+    cursor.execute(
+        f"""
+        WITH query AS (
+            SELECT morganbv_fp(mol_from_smiles(%s::cstring)) AS fingerprint
+        )
+        SELECT m.mol_id,
+               tanimoto_sml(m.fingerprint, q.fingerprint) AS similarity
+        FROM molecules AS m
+        CROSS JOIN query AS q
+        ORDER BY m.fingerprint <%%> q.fingerprint, m.mol_id
+        LIMIT {int(result_limit)}
+        """,
+        (smiles,),
+    )
+    return [
+        (row[0], float(row[1]))
+        for row in cursor.fetchall()
+    ]
+
+
 def plan_metrics(
     plan: dict[str, Any],
-) -> tuple[str | None, str | None, int | None, int | None, int | None]:
+) -> tuple[str | None, str | None, int | None, int | None, int | None, str | None]:
     scan_types = {
         "Bitmap Heap Scan",
         "Foreign Scan",
@@ -119,21 +187,36 @@ def plan_metrics(
     }
     scan_type = None
     index_names: set[str] = set()
-    candidates = 0
     has_bitmap_index_scan = False
     rows_removed_by_recheck = 0
     lossy_heap_blocks = 0
     has_bitmap_heap_scan = False
+    has_sort = False
+    candidates = 0
+    candidate_scan_found = False
     nodes = [plan]
     while nodes:
         node = nodes.pop(0)
+        if node.get("Node Type") == "Sort":
+            has_sort = True
         if scan_type is None and node.get("Node Type") in scan_types:
             scan_type = node["Node Type"]
         if node.get("Index Name"):
             index_names.add(node["Index Name"])
         if node.get("Node Type") == "Bitmap Index Scan":
             has_bitmap_index_scan = True
+            candidate_scan_found = True
             candidates += round(
+                node.get("Actual Rows", 0) * node.get("Actual Loops", 1)
+            )
+        if node.get("Node Type") in {"Index Scan", "Index Only Scan"}:
+            candidate_scan_found = True
+            candidates = round(
+                node.get("Actual Rows", 0) * node.get("Actual Loops", 1)
+            )
+        if node.get("Node Type") in {"Seq Scan", "Parallel Seq Scan"}:
+            candidate_scan_found = True
+            candidates = round(
                 node.get("Actual Rows", 0) * node.get("Actual Loops", 1)
             )
         if node.get("Node Type") == "Bitmap Heap Scan":
@@ -147,9 +230,18 @@ def plan_metrics(
     return (
         scan_type,
         ", ".join(sorted(index_names)) or None,
-        candidates if has_bitmap_index_scan else None,
+        candidates if candidate_scan_found else None,
         rows_removed_by_recheck if has_bitmap_heap_scan else None,
         lossy_heap_blocks if has_bitmap_heap_scan else None,
+        (
+            "Index Scan with no Sort"
+            if scan_type == "Index Scan" and not has_sort
+            else "Seq Scan with Sort"
+            if scan_type in {"Seq Scan", "Parallel Seq Scan"} and has_sort
+            else "Bitmap Heap Scan"
+            if scan_type == "Bitmap Heap Scan"
+            else scan_type
+        ),
     )
 
 
@@ -268,9 +360,17 @@ def main() -> None:
                 "paired_variants": args.variants,
             }
 
+            index_relpages = cursor.execute(
+                """
+                SELECT relpages
+                FROM pg_class
+                WHERE oid = 'molecules_fingerprint_gist'::regclass
+                """
+            ).fetchone()[0]
+
             queries = cursor.execute(
                 """
-                SELECT query_id, smarts
+                SELECT query_id, smarts, query_kind, result_limit
                 FROM bench.query_catalog
                 ORDER BY query_id
                 """
@@ -291,18 +391,25 @@ def main() -> None:
             ).fetchone()[0]
 
             variants = list(VARIANTS) if args.variants else ["gist"]
-            for query_id, smarts in queries:
+            for query_id, smarts, query_kind, result_limit in queries:
                 for _ in range(WARMUP_RUNS):
                     for variant in random.sample(variants, k=len(variants)):
                         set_variant(cursor, variant)
                         try:
-                            explain_with_timeout(
-                                cursor, smarts, args.statement_timeout_ms
-                            )
+                            if query_kind == "similarity":
+                                explain_similarity_with_timeout(
+                                    cursor, smarts, result_limit,
+                                    args.statement_timeout_ms,
+                                )
+                            else:
+                                explain_with_timeout(
+                                    cursor, smarts, args.statement_timeout_ms
+                                )
                         except psycopg.errors.QueryCanceled:
                             print(f"{query_id}/{variant}: warm-up timed out")
 
                 durations = {variant: [] for variant in variants}
+                top10_by_variant: dict[str, list[tuple[int, float]]] = {}
                 iteration = 1
                 target_ms = args.target_query_seconds * 1000
                 max_iterations = args.max_iterations
@@ -310,9 +417,18 @@ def main() -> None:
                     for variant in random.sample(variants, k=len(variants)):
                         set_variant(cursor, variant)
                         try:
-                            document = explain_with_timeout(
-                                cursor, smarts, args.statement_timeout_ms
-                            )
+                            if query_kind == "similarity":
+                                document = explain_similarity_with_timeout(
+                                    cursor, smarts, result_limit,
+                                    args.statement_timeout_ms,
+                                )
+                                top10_by_variant[variant] = similarity_top10(
+                                    cursor, smarts, result_limit
+                                )
+                            else:
+                                document = explain_with_timeout(
+                                    cursor, smarts, args.statement_timeout_ms
+                                )
                         except psycopg.errors.QueryCanceled as error:
                             cursor.execute(
                                 """
@@ -344,6 +460,7 @@ def main() -> None:
                             candidates,
                             rows_removed_by_recheck,
                             lossy_heap_blocks,
+                            plan_shape,
                         ) = plan_metrics(plan)
                         cursor.execute(
                             """
@@ -352,9 +469,9 @@ def main() -> None:
                                  plan_rows, actual_rows, shared_hit, shared_read,
                                  scan_type, index_name, planning_ms, plan_json,
                                  candidates, rows_removed_by_recheck,
-                                 lossy_heap_blocks)
+                                 lossy_heap_blocks, plan_shape, index_relpages)
                             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                                    %s, %s, %s, %s, %s, %s)
+                                    %s, %s, %s, %s, %s, %s, %s, %s)
                             """,
                             (
                                 run_id,
@@ -373,9 +490,22 @@ def main() -> None:
                                 candidates,
                                 rows_removed_by_recheck,
                                 lossy_heap_blocks,
+                                plan_shape,
+                                index_relpages,
                             ),
                         )
                         durations[variant].append(document["Execution Time"])
+
+                    if (
+                        query_kind == "similarity"
+                        and args.variants
+                        and set(top10_by_variant) == set(variants)
+                    ):
+                        if top10_by_variant["seq"] != top10_by_variant["gist"]:
+                            raise RuntimeError(
+                                f"{query_id}: top-10 similarity equality assertion "
+                                "failed between seq and gist variants"
+                            )
 
                     if iteration == PILOT_RUNS:
                         median_ms = max(sum(
@@ -404,31 +534,39 @@ def main() -> None:
 
     print(f"run_id={run_id}")
     print(
-        "query_id\tvariant\titerations\ttimeouts\tmin_ms\tp50_ms\tiqr_ms"
-        "\tmatches\tscan_type\tindex_name\tmax_shared_read\tmax_candidates"
-        "\tmax_rows_removed_by_recheck\tmax_lossy_heap_blocks"
+        "query_id\tvariant\titerations\ttimeouts\tplanning_p50_ms"
+        "\tplanning_iqr_ms\texecution_p50_ms\texecution_iqr_ms"
+        "\tmatches\tscan_type\tindex_name\tmax_shared_hit\tmax_shared_read"
+        "\tindex_relpages\tmax_rows_removed_by_recheck"
+        "\tmax_lossy_heap_blocks\tplan_shape"
     )
     for (
         query_id,
         variant,
         iterations,
         timeouts,
-        min_ms,
-        p50,
-        iqr,
+        planning_p50,
+        planning_iqr,
+        execution_p50,
+        execution_iqr,
         matches,
         scan_type,
         index_name,
+        max_shared_hit,
         max_shared_read,
-        max_candidates,
+        index_relpages,
         max_rows_removed_by_recheck,
         max_lossy_heap_blocks,
+        plan_shape,
     ) in summary:
         print(
-            f"{query_id}\t{variant}\t{iterations}\t{timeouts}\t{min_ms}\t{p50}"
-            f"\t{iqr}\t{matches}\t{scan_type}\t{index_name or '-'}"
-            f"\t{max_shared_read}\t{max_candidates}"
+            f"{query_id}\t{variant}\t{iterations}\t{timeouts}"
+            f"\t{planning_p50}\t{planning_iqr}"
+            f"\t{execution_p50}\t{execution_iqr}"
+            f"\t{matches}\t{scan_type}\t{index_name or '-'}"
+            f"\t{max_shared_hit}\t{max_shared_read}\t{index_relpages}"
             f"\t{max_rows_removed_by_recheck}\t{max_lossy_heap_blocks}"
+            f"\t{plan_shape}"
         )
     if args.variants:
         print("query_id\tpaired_iterations\tmedian_seq_over_gist_ratio")

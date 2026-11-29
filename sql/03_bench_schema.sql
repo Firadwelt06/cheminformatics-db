@@ -7,6 +7,13 @@ CREATE TABLE IF NOT EXISTS bench.query_catalog (
 );
 
 ALTER TABLE bench.query_catalog
+    ADD COLUMN IF NOT EXISTS query_kind text NOT NULL DEFAULT 'substructure';
+ALTER TABLE bench.query_catalog
+    ADD COLUMN IF NOT EXISTS result_limit integer NOT NULL DEFAULT 10;
+ALTER TABLE bench.query_catalog
+    ADD COLUMN IF NOT EXISTS query_mol_id bigint;
+
+ALTER TABLE bench.query_catalog
     ADD COLUMN IF NOT EXISTS smarts text;
 ALTER TABLE bench.query_catalog
     ADD COLUMN IF NOT EXISTS sql_text text;
@@ -109,6 +116,10 @@ ALTER TABLE bench.run_results
     ADD COLUMN IF NOT EXISTS rows_removed_by_recheck bigint;
 ALTER TABLE bench.run_results
     ADD COLUMN IF NOT EXISTS lossy_heap_blocks bigint;
+ALTER TABLE bench.run_results
+    ADD COLUMN IF NOT EXISTS plan_shape text;
+ALTER TABLE bench.run_results
+    ADD COLUMN IF NOT EXISTS index_relpages integer;
 ALTER TABLE bench.run_results
     ALTER COLUMN exec_ms DROP NOT NULL;
 
