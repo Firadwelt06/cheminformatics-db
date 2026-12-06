@@ -90,16 +90,30 @@ try {
         throw "The paired benchmark smoke run failed with exit code $LASTEXITCODE."
     }
 
-    $query = "SELECT (SELECT count(*) FROM bbbp_stage), (SELECT count(*) FROM dataset_records WHERE dataset = 'bbbp'), (SELECT count(*) FROM ingest_rejects WHERE dataset = 'bbbp'), (SELECT count(*) FROM molecules);"
+    $query = @"
+SELECT format('%s|%s|%s|%s|%s|%s|%s|%s|%s|%s',
+    (SELECT count(*) FROM bbbp_stage),
+    (SELECT count(*) FROM dataset_records WHERE dataset = 'bbbp'),
+    (SELECT count(*) FROM ingest_rejects WHERE dataset = 'bbbp'),
+    (SELECT count(*) FROM molecules),
+    (SELECT count(*) FROM pg_extension WHERE extname = 'rdkit'),
+    (SELECT count(*) FROM pg_indexes
+     WHERE schemaname = 'public'
+       AND indexname IN ('molecules_mol_gist', 'molecules_fingerprint_gist')),
+    (SELECT count(*) FROM molecules WHERE mol @> 'S(=O)(=O)N'::qmol),
+    (SELECT count(*) FROM molecules WHERE mol @> 'c1ccccc1'::qmol),
+    (SELECT count(*) FROM molecules WHERE mol @> 'C(=O)[OH]'::qmol),
+    (SELECT count(*) FROM molecules WHERE mol @> '[#6]'::qmol));
+"@
     $psqlCommand = 'psql -X -A -t -F "|" -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "' + $query + '"'
     $actual = (& docker compose exec -T db sh -c $psqlCommand | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) {
         throw "Count verification query failed with exit code $LASTEXITCODE."
     }
 
-    $expected = '2039|2039|0|1975'
+    $expected = '2039|2039|0|1975|1|2|57|1367|201|1974'
     if ($actual -ne $expected) {
-        throw "Count verification failed. Expected $expected but got '$actual'."
+        throw "Rebuild verification failed. Expected $expected but got '$actual'."
     }
 
     $rebuiltSchema = Get-DbSchemaDump
@@ -111,7 +125,7 @@ try {
         throw "Rebuilt schema differs from the live schema:`n$($differences | Out-String)"
     }
 
-    Write-Output "Verification passed: $actual (staged|loaded|rejected|distinct molecules); paired smoke run and schema dump match passed."
+    Write-Output "Verification passed: $actual (staged|loaded|rejected|molecules|RDKit extension|GiST indexes|Q2|Q3|Q4|Q5 matches); paired smoke run and schema dump match passed."
 }
 finally {
     Pop-Location
