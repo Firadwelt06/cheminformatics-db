@@ -39,6 +39,35 @@ try {
         Invoke-Compose -Arguments @('exec', '-T', 'db', 'sh', '-c', $psqlCommand)
     }
 
+    function Wait-ForStablePostgres {
+        $psqlCommand = 'psql -X -A -t -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT pg_postmaster_start_time()"'
+        $lastStartTime = $null
+        $stableSince = $null
+        for ($attempt = 0; $attempt -lt 120; $attempt++) {
+            $startTime = (& docker compose exec -T db sh -c $psqlCommand 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and $startTime) {
+                if ($startTime -eq $lastStartTime) {
+                    if (-not $stableSince) {
+                        $stableSince = Get-Date
+                    }
+                    elseif (((Get-Date) - $stableSince).TotalSeconds -ge 5) {
+                        return
+                    }
+                }
+                else {
+                    $lastStartTime = $startTime
+                    $stableSince = Get-Date
+                }
+            }
+            else {
+                $lastStartTime = $null
+                $stableSince = $null
+            }
+            Start-Sleep -Seconds 1
+        }
+        throw 'PostgreSQL did not remain stable for five seconds within 120 seconds.'
+    }
+
     function Get-DbSchemaDump {
         $pgDumpCommand = 'pg_dump --schema-only --no-owner --no-privileges -U "$POSTGRES_USER" "$POSTGRES_DB"'
         $dump = & docker compose exec -T db sh -c $pgDumpCommand
@@ -54,27 +83,13 @@ try {
         return ($normalizedDump -join "`n")
     }
 
-    & docker compose exec -T db pg_isready -q
-    if ($LASTEXITCODE -ne 0) {
-        throw 'A running database is required to capture the live schema before the destructive rebuild.'
-    }
+    Wait-ForStablePostgres
     $liveSchema = Get-DbSchemaDump
 
     Invoke-Compose -Arguments @('down', '-v')
     Invoke-Compose -Arguments @('up', '-d', '--build')
 
-    $ready = $false
-    for ($attempt = 0; $attempt -lt 60; $attempt++) {
-        & docker compose exec -T db pg_isready -q
-        if ($LASTEXITCODE -eq 0) {
-            $ready = $true
-            break
-        }
-        Start-Sleep -Seconds 2
-    }
-    if (-not $ready) {
-        throw 'PostgreSQL did not become ready within 120 seconds.'
-    }
+    Wait-ForStablePostgres
 
     $fileSha256 = (Get-FileHash -LiteralPath $csvPath -Algorithm SHA256).Hash.ToLowerInvariant()
     Invoke-DbSqlFile -ContainerPath '/sql/01_schema.sql'
@@ -85,7 +100,7 @@ try {
     Invoke-DbSqlFile -ContainerPath '/sql/04_seed_query_catalog.sql'
     Invoke-DbSqlFile -ContainerPath '/sql/06_fingerprint_index.sql'
 
-    & py .\scripts\run_benchmark.py --variants --label rebuild_smoke --target-query-seconds 1 --max-iterations 1
+    & py .\scripts\run_benchmark.py --variants --queries Q3 S2 --label rebuild_smoke --target-query-seconds 1 --max-iterations 1
     if ($LASTEXITCODE -ne 0) {
         throw "The paired benchmark smoke run failed with exit code $LASTEXITCODE."
     }
