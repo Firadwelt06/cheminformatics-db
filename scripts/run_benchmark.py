@@ -18,7 +18,12 @@ from psycopg.types.json import Jsonb
 EXPECTED_MOLECULES = 1975
 WARMUP_RUNS = 3
 PILOT_RUNS = 1
-VARIANTS = {"seq": ("off", "off"), "gist": ("on", "on")}
+VARIANTS = {
+    "default": ("on", "on", "on"),
+    "seq": ("on", "off", "off"),
+    "bitmap": ("off", "off", "on"),
+    "gist": ("on", "on", "on"),
+}
 DEFAULT_DSN = "postgresql://chem:chem_dev_pw@localhost:5432/chemdb"
 SUMMARY_SQL = """
     SELECT query_id, variant,
@@ -246,13 +251,14 @@ def plan_metrics(
 
 
 def set_variant(cursor: psycopg.Cursor[Any], variant: str) -> None:
-    indexscan, bitmapscan = VARIANTS[variant]
+    seqscan, indexscan, bitmapscan = VARIANTS[variant]
     cursor.execute(
         """
-        SELECT set_config('enable_indexscan', %s, false),
+        SELECT set_config('enable_seqscan', %s, false),
+               set_config('enable_indexscan', %s, false),
                set_config('enable_bitmapscan', %s, false)
         """,
-        (indexscan, bitmapscan),
+        (seqscan, indexscan, bitmapscan),
     )
 
 
@@ -280,10 +286,22 @@ def main() -> None:
         default="benchmark",
         help="descriptive label recorded for this benchmark run (default: benchmark)",
     )
-    parser.add_argument(
+    variant_group = parser.add_mutually_exclusive_group()
+    variant_group.add_argument(
         "--variants",
         action="store_true",
         help="interleave sequential-scan and planner-free GiST variants per iteration",
+    )
+    variant_group.add_argument(
+        "--planner-comparison",
+        action="store_true",
+        help="interleave default, forced sequential, and forced bitmap plans",
+    )
+    parser.add_argument(
+        "--queries",
+        nargs="+",
+        metavar="QUERY_ID",
+        help="limit the run to selected catalog query IDs",
     )
     parser.add_argument(
         "--dsn",
@@ -356,8 +374,14 @@ def main() -> None:
                 "statement_timeout": statement_timeout,
                 "target_query_seconds": args.target_query_seconds,
                 "max_iterations": args.max_iterations,
-                "variants": list(VARIANTS) if args.variants else ["gist"],
-                "paired_variants": args.variants,
+                "variants": (
+                    ["default", "seq", "bitmap"]
+                    if args.planner_comparison
+                    else ["seq", "gist"]
+                    if args.variants
+                    else ["gist"]
+                ),
+                "paired_variants": args.variants or args.planner_comparison,
             }
 
             index_relpages = cursor.execute(
@@ -368,16 +392,19 @@ def main() -> None:
                 """
             ).fetchone()[0]
 
-            queries = cursor.execute(
-                """
+            query_sql = """
                 SELECT query_id, smarts, query_kind, result_limit
                 FROM bench.query_catalog
-                ORDER BY query_id
-                """
-            ).fetchall()
+            """
+            query_params: tuple[Any, ...] = ()
+            if args.queries:
+                query_sql += " WHERE query_id = ANY(%s)"
+                query_params = (args.queries,)
+            query_sql += " ORDER BY query_id"
+            queries = cursor.execute(query_sql, query_params).fetchall()
             if not queries:
                 raise RuntimeError(
-                    "bench.query_catalog is empty; seed the benchmark queries first."
+                    "No matching benchmark queries found in bench.query_catalog."
                 )
 
             run_id = cursor.execute(
@@ -390,7 +417,13 @@ def main() -> None:
                 (args.label, git_revision(), pg_version, row_count, Jsonb(settings)),
             ).fetchone()[0]
 
-            variants = list(VARIANTS) if args.variants else ["gist"]
+            variants = (
+                ["default", "seq", "bitmap"]
+                if args.planner_comparison
+                else ["seq", "gist"]
+                if args.variants
+                else ["gist"]
+            )
             for query_id, smarts, query_kind, result_limit in queries:
                 for _ in range(WARMUP_RUNS):
                     for variant in random.sample(variants, k=len(variants)):
@@ -501,11 +534,17 @@ def main() -> None:
                         and args.variants
                         and set(top10_by_variant) == set(variants)
                     ):
-                        if top10_by_variant["seq"] != top10_by_variant["gist"]:
-                            raise RuntimeError(
-                                f"{query_id}: top-10 similarity equality assertion "
-                                "failed between seq and gist variants"
-                            )
+                        reference_variant = variants[0]
+                        for comparison_variant in variants[1:]:
+                            if (
+                                top10_by_variant[reference_variant]
+                                != top10_by_variant[comparison_variant]
+                            ):
+                                raise RuntimeError(
+                                    f"{query_id}: top-10 similarity equality "
+                                    f"assertion failed between {reference_variant} "
+                                    f"and {comparison_variant} variants"
+                                )
 
                     if iteration == PILOT_RUNS:
                         median_ms = max(sum(
