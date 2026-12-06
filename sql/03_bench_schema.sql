@@ -121,6 +121,8 @@ ALTER TABLE bench.run_results
 ALTER TABLE bench.run_results
     ADD COLUMN IF NOT EXISTS index_relpages integer;
 ALTER TABLE bench.run_results
+    ADD COLUMN IF NOT EXISTS workers_launched integer;
+ALTER TABLE bench.run_results
     ALTER COLUMN exec_ms DROP NOT NULL;
 
 DO $$

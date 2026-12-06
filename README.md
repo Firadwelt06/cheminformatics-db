@@ -34,6 +34,57 @@ The GiST `mol` plans estimate 2 rows for every SMARTS. Q3 actually matches
 from one machine and a small dataset, not large-scale performance promises.
 Repeated baseline p50s differed by 29–216% for Q1–Q5; interleaved pairing
 reduces separate-run timing confounds but cannot eliminate system noise.
+A findings-led narrative draft is in [docs/blog-post.md](docs/blog-post.md).
+
+### Planner selectivity and function cost
+
+For Q1–Q8, PostgreSQL estimated 2 rows for every `mol @> qmol` predicate
+(`contsel`), regardless of the actual result:
+
+| Query | Estimated | Actual | Actual / estimated |
+|---|---:|---:|---:|
+| Q1 | 2 | 1 | 0.5x |
+| Q2 | 2 | 57 | 28.5x |
+| Q3 | 2 | 1,367 | 683.5x |
+| Q4 | 2 | 201 | 100.5x |
+| Q5 | 2 | 1,974 | 987x |
+| Q6–Q8 | 2 each | 0 each | 0x |
+
+This estimate is not fixed by changing function `COST`; `contsel` is a
+constant-selectivity estimator. At 1,975 rows the Q3/Q5 plan choice was not
+measurable: in run 54, default, forced-bitmap, and forced-sequential execution
+medians overlapped within broad IQRs. The practical risk is at larger scale or
+in joins, where an underestimate can drive a poor join strategy.
+
+The operator implementation `public.substruct(mol,qmol)` currently has
+`COST 1`. A transactional filter-order test on
+`mol @> 'c1ccccc1'::qmol AND mol_id < 1000` showed the mechanism: at cost 1,
+the structure predicate was evaluated first; at cost 1000, PostgreSQL placed
+the cheap `mol_id` filter first. With `track_functions = all`, the function
+call count fell from 1,975 to 999 (the number of rows with `mol_id < 1000`),
+while both queries returned 612 rows. The test rolled back and left the
+installed cost unchanged. An approximate calibration from the observed
+~40-microsecond per-call cost versus ~0.05–0.1 microseconds for a simple
+operator suggests testing a `COST` in the hundreds to about 1,000; this is a
+workload-specific starting range, not a universal setting.
+
+`ALTER OPERATOR ... SET (RESTRICT = ...)` alone does not provide a
+chemistry-aware estimator: the built-in `contsel` remains a generic fixed
+estimate. A custom selectivity estimator requires extension/C implementation.
+For join workloads, a documented workaround is to materialize the molecule
+filter as a separate step, or cache pattern-to-matching-ID results, so later
+joins consume explicit matches rather than relying on this estimate. This
+workaround is documented, not implemented.
+The full estimates, plan timings, SQL, and call-count evidence are in the
+[planner selectivity journal](docs/journal/planner-selectivity.md).
+
+RDKit's substructure function is parallel-safe, but forced parallel scans did
+not help at this table size. Across 30 interleaved iterations, execution
+medians increased from 125 to 417 ms for Q3 and from 189 to 526 ms for Q5 as
+worker requests rose from 0 to 8 (only 7 workers launched at the highest
+setting). The table is about 2 MB and the host has four CPUs; this is a
+small-table/oversubscription result, not a conclusion about larger tables.
+See the [parallel worker journal](docs/journal/parallel-workers.md).
 
 No single per-row parsing-versus-stored-`mol` timing is reported: the saved
 evidence does not preserve enough query/run provenance to reconcile earlier
@@ -116,6 +167,11 @@ acceptable; `-WhatIf` previews the action.
   large-scale speedup. The current example uses Morgan bit fingerprints and
   an explicit threshold; its index and threshold behavior should be measured
   again on larger data.
+- On the 1,975-row table, five-run GiST build tests showed extra concurrent
+  build phases and longer median client time than plain builds; timings were
+  noisy and `maintenance_work_mem` had no conclusive effect. See the [build
+  mechanism journal](docs/journal/gist-build-mechanism.md); scale measurements
+  are deferred to Week 3.
 - The pinned BBBP artifact has 2,039 source rows, not the 2,053 compounds
   reported in the original MoleculeNet paper. See [Wu et al. (2018)](https://pmc.ncbi.nlm.nih.gov/articles/PMC5868307/).
 - **Week 3:** evaluate a 10-million-row workload and report throughput,

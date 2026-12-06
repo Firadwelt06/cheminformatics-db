@@ -49,6 +49,7 @@ SUMMARY_SQL = """
            max(index_relpages) AS index_relpages,
            max(rows_removed_by_recheck) AS max_rows_removed_by_recheck,
            max(lossy_heap_blocks) AS max_lossy_heap_blocks,
+           max(workers_launched) AS max_workers_launched,
            mode() WITHIN GROUP (ORDER BY plan_shape) AS plan_shape
     FROM bench.run_results
     WHERE run_id = %s
@@ -180,7 +181,15 @@ def similarity_top10(
 
 def plan_metrics(
     plan: dict[str, Any],
-) -> tuple[str | None, str | None, int | None, int | None, int | None, str | None]:
+) -> tuple[
+    str | None,
+    str | None,
+    int | None,
+    int | None,
+    int | None,
+    int | None,
+    str | None,
+]:
     scan_types = {
         "Bitmap Heap Scan",
         "Foreign Scan",
@@ -199,27 +208,35 @@ def plan_metrics(
     has_sort = False
     candidates = 0
     candidate_scan_found = False
+    workers_launched = 0
+    has_gather = False
     nodes = [plan]
     while nodes:
         node = nodes.pop(0)
         if node.get("Node Type") == "Sort":
             has_sort = True
-        if scan_type is None and node.get("Node Type") in scan_types:
-            scan_type = node["Node Type"]
+        if node.get("Node Type") == "Gather":
+            has_gather = True
+        workers_launched += node.get("Workers Launched", 0)
+        node_type = node.get("Node Type")
+        if node_type == "Seq Scan" and node.get("Parallel Aware"):
+            node_type = "Parallel Seq Scan"
+        if scan_type is None and node_type in scan_types:
+            scan_type = node_type
         if node.get("Index Name"):
             index_names.add(node["Index Name"])
-        if node.get("Node Type") == "Bitmap Index Scan":
+        if node_type == "Bitmap Index Scan":
             has_bitmap_index_scan = True
             candidate_scan_found = True
             candidates += round(
                 node.get("Actual Rows", 0) * node.get("Actual Loops", 1)
             )
-        if node.get("Node Type") in {"Index Scan", "Index Only Scan"}:
+        if node_type in {"Index Scan", "Index Only Scan"}:
             candidate_scan_found = True
             candidates = round(
                 node.get("Actual Rows", 0) * node.get("Actual Loops", 1)
             )
-        if node.get("Node Type") in {"Seq Scan", "Parallel Seq Scan"}:
+        if node_type in {"Seq Scan", "Parallel Seq Scan"}:
             candidate_scan_found = True
             candidates = round(
                 node.get("Actual Rows", 0) * node.get("Actual Loops", 1)
@@ -238,7 +255,11 @@ def plan_metrics(
         candidates if candidate_scan_found else None,
         rows_removed_by_recheck if has_bitmap_heap_scan else None,
         lossy_heap_blocks if has_bitmap_heap_scan else None,
+        workers_launched,
         (
+            "Gather -> Parallel Seq Scan"
+            if scan_type == "Parallel Seq Scan" and has_gather and not has_sort
+            else
             "Index Scan with no Sort"
             if scan_type == "Index Scan" and not has_sort
             else "Seq Scan with Sort"
@@ -251,6 +272,23 @@ def plan_metrics(
 
 
 def set_variant(cursor: psycopg.Cursor[Any], variant: str) -> None:
+    if variant.startswith("workers_"):
+        workers = int(variant.removeprefix("workers_"))
+        cursor.execute(f"ALTER TABLE molecules SET (parallel_workers = {workers})")
+        cursor.execute(
+            """
+            SELECT set_config('enable_seqscan', 'on', false),
+                   set_config('enable_indexscan', 'off', false),
+                   set_config('enable_bitmapscan', 'off', false),
+                   set_config('min_parallel_table_scan_size', '0', false),
+                   set_config('parallel_setup_cost', '0', false),
+                   set_config('parallel_tuple_cost', '0', false),
+                   set_config('max_parallel_workers', '8', false),
+                   set_config('max_parallel_workers_per_gather', %s, false)
+            """,
+            (str(workers),),
+        )
+        return
     seqscan, indexscan, bitmapscan = VARIANTS[variant]
     cursor.execute(
         """
@@ -260,6 +298,31 @@ def set_variant(cursor: psycopg.Cursor[Any], variant: str) -> None:
         """,
         (seqscan, indexscan, bitmapscan),
     )
+
+
+def reset_parallel_variant(
+    cursor: psycopg.Cursor[Any],
+    variant: str,
+    original_parallel_workers: str | None,
+) -> None:
+    if variant.startswith("workers_"):
+        if original_parallel_workers is None:
+            cursor.execute("ALTER TABLE molecules RESET (parallel_workers)")
+        else:
+            cursor.execute(
+                "ALTER TABLE molecules SET "
+                f"(parallel_workers = {int(original_parallel_workers)})"
+            )
+
+
+def variant_names(args: argparse.Namespace) -> list[str]:
+    if args.parallel_workers is not None:
+        return [f"workers_{workers}" for workers in args.parallel_workers]
+    if args.planner_comparison:
+        return ["default", "seq", "bitmap"]
+    if args.variants:
+        return ["seq", "gist"]
+    return ["gist"]
 
 
 def explain_with_timeout(
@@ -297,6 +360,13 @@ def main() -> None:
         action="store_true",
         help="interleave default, forced sequential, and forced bitmap plans",
     )
+    variant_group.add_argument(
+        "--parallel-workers",
+        nargs="+",
+        type=int,
+        metavar="N",
+        help="interleave forced sequential plans requesting these worker counts",
+    )
     parser.add_argument(
         "--queries",
         nargs="+",
@@ -327,8 +397,21 @@ def main() -> None:
         help="maximum timed iterations per query (default: 100)",
     )
     args = parser.parse_args()
-    if args.statement_timeout_ms <= 0 or args.target_query_seconds <= 0 or args.max_iterations <= 0:
+    if (
+        args.statement_timeout_ms <= 0
+        or args.target_query_seconds <= 0
+        or args.max_iterations <= 0
+    ):
         parser.error("timeout, target duration, and max iterations must all be positive")
+    if args.parallel_workers and any(
+        workers < 0 or workers > 8 for workers in args.parallel_workers
+    ):
+        parser.error("parallel worker counts must be between 0 and 8")
+    if (
+        args.parallel_workers
+        and len(set(args.parallel_workers)) != len(args.parallel_workers)
+    ):
+        parser.error("parallel worker counts must be unique")
 
     with psycopg.connect(args.dsn, autocommit=True) as connection:
         with connection.cursor() as cursor:
@@ -365,6 +448,7 @@ def main() -> None:
                 enable_bitmapscan,
             ) = cursor.fetchone()
             statement_timeout = f"{args.statement_timeout_ms}ms"
+            variants = variant_names(args)
             settings = {
                 "work_mem": work_mem,
                 "shared_buffers": shared_buffers,
@@ -374,14 +458,12 @@ def main() -> None:
                 "statement_timeout": statement_timeout,
                 "target_query_seconds": args.target_query_seconds,
                 "max_iterations": args.max_iterations,
-                "variants": (
-                    ["default", "seq", "bitmap"]
-                    if args.planner_comparison
-                    else ["seq", "gist"]
-                    if args.variants
-                    else ["gist"]
+                "parallel_workers_requested": args.parallel_workers,
+                "parallel_cost_overrides": bool(args.parallel_workers),
+                "variants": variants,
+                "paired_variants": bool(
+                    args.variants or args.planner_comparison or args.parallel_workers
                 ),
-                "paired_variants": args.variants or args.planner_comparison,
             }
 
             index_relpages = cursor.execute(
@@ -417,13 +499,19 @@ def main() -> None:
                 (args.label, git_revision(), pg_version, row_count, Jsonb(settings)),
             ).fetchone()[0]
 
-            variants = (
-                ["default", "seq", "bitmap"]
-                if args.planner_comparison
-                else ["seq", "gist"]
-                if args.variants
-                else ["gist"]
-            )
+            original_parallel_workers = None
+            if args.parallel_workers is not None:
+                original_parallel_workers = cursor.execute(
+                    """
+                    SELECT (
+                        SELECT option_value
+                        FROM pg_options_to_table(c.reloptions)
+                        WHERE option_name = 'parallel_workers'
+                    )
+                    FROM pg_class AS c
+                    WHERE c.oid = 'molecules'::regclass
+                    """
+                ).fetchone()[0]
             for query_id, smarts, query_kind, result_limit in queries:
                 for _ in range(WARMUP_RUNS):
                     for variant in random.sample(variants, k=len(variants)):
@@ -440,6 +528,10 @@ def main() -> None:
                                 )
                         except psycopg.errors.QueryCanceled:
                             print(f"{query_id}/{variant}: warm-up timed out")
+                        finally:
+                            reset_parallel_variant(
+                                cursor, variant, original_parallel_workers
+                            )
 
                 durations = {variant: [] for variant in variants}
                 top10_by_variant: dict[str, list[tuple[int, float]]] = {}
@@ -484,6 +576,10 @@ def main() -> None:
                                 f"{args.statement_timeout_ms} ms"
                             )
                             continue
+                        finally:
+                            reset_parallel_variant(
+                                cursor, variant, original_parallel_workers
+                            )
                         plan = document["Plan"]
                         shared_hit = plan.get("Shared Hit Blocks", 0)
                         shared_read = plan.get("Shared Read Blocks", 0)
@@ -493,6 +589,7 @@ def main() -> None:
                             candidates,
                             rows_removed_by_recheck,
                             lossy_heap_blocks,
+                            workers_launched,
                             plan_shape,
                         ) = plan_metrics(plan)
                         cursor.execute(
@@ -502,9 +599,10 @@ def main() -> None:
                                  plan_rows, actual_rows, shared_hit, shared_read,
                                  scan_type, index_name, planning_ms, plan_json,
                                  candidates, rows_removed_by_recheck,
-                                 lossy_heap_blocks, plan_shape, index_relpages)
+                                 lossy_heap_blocks, plan_shape, index_relpages,
+                                 workers_launched)
                             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                                    %s, %s, %s, %s, %s, %s, %s, %s)
+                                    %s, %s, %s, %s, %s, %s, %s, %s, %s)
                             """,
                             (
                                 run_id,
@@ -525,6 +623,7 @@ def main() -> None:
                                 lossy_heap_blocks,
                                 plan_shape,
                                 index_relpages,
+                                workers_launched,
                             ),
                         )
                         durations[variant].append(document["Execution Time"])
@@ -577,7 +676,7 @@ def main() -> None:
         "\tplanning_iqr_ms\texecution_p50_ms\texecution_iqr_ms"
         "\tmatches\tscan_type\tindex_name\tmax_shared_hit\tmax_shared_read"
         "\tindex_relpages\tmax_rows_removed_by_recheck"
-        "\tmax_lossy_heap_blocks\tplan_shape"
+        "\tmax_lossy_heap_blocks\tmax_workers_launched\tplan_shape"
     )
     for (
         query_id,
@@ -596,6 +695,7 @@ def main() -> None:
         index_relpages,
         max_rows_removed_by_recheck,
         max_lossy_heap_blocks,
+        max_workers_launched,
         plan_shape,
     ) in summary:
         print(
@@ -605,7 +705,7 @@ def main() -> None:
             f"\t{matches}\t{scan_type}\t{index_name or '-'}"
             f"\t{max_shared_hit}\t{max_shared_read}\t{index_relpages}"
             f"\t{max_rows_removed_by_recheck}\t{max_lossy_heap_blocks}"
-            f"\t{plan_shape}"
+            f"\t{max_workers_launched}\t{plan_shape}"
         )
     if args.variants:
         print("query_id\tpaired_iterations\tmedian_seq_over_gist_ratio")
