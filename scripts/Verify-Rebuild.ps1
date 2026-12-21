@@ -83,6 +83,7 @@ try {
         return ($normalizedDump -join "`n")
     }
 
+    Invoke-Compose -Arguments @('up', '-d', 'db')
     Wait-ForStablePostgres
     $liveSchema = Get-DbSchemaDump
 
