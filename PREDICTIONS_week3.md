@@ -37,3 +37,27 @@ unplanned swapping. They are hypotheses, not performance claims.
 **Least confident:** the 10M mol GiST build-time estimate. Extrapolating from a
 small test to millions of molecules compounds uncertainty in index-build
 behavior, CPU cost per molecule, memory pressure, and storage throughput.
+
+## Dated addendum (2026-12-21)
+
+The running PostgreSQL container reported these actual settings:
+
+| Setting | Value |
+|---|---:|
+| `shared_buffers` | 163848 kB |
+| `effective_cache_size` | 5242888 kB |
+| `maintenance_work_mem` | 65536 kB |
+| `max_wal_size` | 1024 MB |
+| `/dev/shm` | 1.0G total (1.1M used when measured) |
+
+`PGDATA` is on an HDD (storage detail provided for this addendum). The settings
+and storage context differ from the original prediction's 1 GB
+`maintenance_work_mem` reference and assumption of enough memory/disk to avoid
+unplanned swapping.
+
+**Updated 10M mol GiST build-time planning range: 5–24 hours.** This is a
+provisional recommendation, not a measured result or a confidence interval.
+The lower end retains the original 5-hour point estimate; the upper end allows
+for greater I/O and memory-pressure costs with `PGDATA` on HDD and
+`maintenance_work_mem` at 64 MB. No 10M build or HDD throughput measurement is
+available, so the build could take longer.

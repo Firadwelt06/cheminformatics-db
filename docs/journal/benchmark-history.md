@@ -133,3 +133,18 @@ path, not a measured large-scale speedup.
 The former README per-row timings (~0.06 and ~0.036 ms/row) do not have enough
 preserved query/run provenance to reconcile. They have been removed from the
 headline claims rather than implying they measure the same query.
+
+## PostgreSQL runtime memory snapshot (2026-12-21)
+
+Measured inside the running `chem-pg` container:
+
+| Setting | Value |
+|---|---:|
+| `shared_buffers` | 163848 kB |
+| `effective_cache_size` | 5242888 kB |
+| `maintenance_work_mem` | 65536 kB |
+| `max_wal_size` | 1024 MB |
+| `/dev/shm` (`df -h`) | 1.0G size, 1.1M used, 1023M available (1% used) |
+
+The container's configured shared-memory allocation was 1 GiB. Compose already
+sets `shm_size: 1g`.
