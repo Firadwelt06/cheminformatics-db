@@ -17,6 +17,8 @@ __pycache__/
 pgdata/
 *.log
 /data/bbbp.csv
+/data/chembl_37_chemreps.txt
+/data/chembl_37_chemreps.txt.gz
 
 # Editor and operating-system files
 .idea/
