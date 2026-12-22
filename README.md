@@ -177,6 +177,40 @@ acceptable; `-WhatIf` previews the action.
 - **Week 3:** evaluate a 10-million-row workload and report throughput,
   storage, planner estimates, and paired timings.
 
+## PubChem batch loader
+
+The PubChem loader stores its tables in the `pubchem_loader` schema so it does
+not conflict with the existing `public.molecules` table. Initialize the
+restartable batch tables, then run a 100k-row worker trial:
+
+```powershell
+docker compose exec -T db psql -v ON_ERROR_STOP=1 -U chem -d chemdb -f /sql/08_pubchem_loader.sql
+python scripts\load_pubchem.py --source pubchem_100k_w1 --max-rows 100000 --batch-size 25000 --workers 1
+```
+
+For worker scaling, use a unique `--source` value for each trial and vary
+`--workers` from 1 to 4. The loader reports COPY and parse/insert time per batch,
+their totals, wall-clock elapsed time, and verifies that loaded molecules plus
+rejects equal the selected input prefix. A full load defaults to the complete
+`data/pubchem_10.2M.smi.gz` file. To resume after a database restart, rerun the
+same command with the same source, input prefix, and batch size; committed
+batches are skipped and an interrupted batch rolls back.
+
+For the 10-million-input-record scale rung, use the first 100 batches of
+`pubchem_cid_smiles_10.2m`; the full source has 102 batches. The 10M rung
+contains 9,999,168 parsed molecules and 832 rejects. If building a scale-rung
+index later, constrain it to that source and those first 100 batches:
+
+```sql
+CREATE INDEX molecules_10m_mol_gist
+ON pubchem_loader.molecules USING gist (mol)
+WHERE source = 'pubchem_cid_smiles_10.2m' AND batch_no <= 100;
+```
+
+This is the intended target definition, not an instruction that the index has
+already been built. Canonical-SMILES and InChIKey deduplication are separate
+work and have not been performed.
+
 ## License and data
 
 The repository's code and documentation are licensed under the [MIT License](LICENSE).

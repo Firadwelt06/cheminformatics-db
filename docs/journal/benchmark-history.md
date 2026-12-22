@@ -148,3 +148,98 @@ Measured inside the running `chem-pg` container:
 
 The container's configured shared-memory allocation was 1 GiB. Compose already
 sets `shm_size: 1g`.
+
+## PubChem loader 100k worker trial (2026-12-22)
+
+The first 100,000 records of the PubChem prefix were loaded into independent
+sources for each worker count, using four 25,000-row transactions per run.
+Every run reconciled to 99,980 molecules plus 20 parse rejects. COPY and
+parse/insert values are sums of the per-batch timings; elapsed time is wall
+clock for the full command, including input scan and reconciliation.
+
+| Workers | COPY total (s) | Parse/insert total (s) | Elapsed (s) |
+|---:|---:|---:|---:|
+| 1 | 0.556 | 38.377 | 40.516 |
+| 2 | 0.527 | 52.811 | 27.803 |
+| 3 | 0.694 | 62.529 | 35.032 |
+| 4 | 0.876 | 151.841 | 40.503 |
+
+Two workers had the shortest elapsed time in this single small trial; the
+result is preliminary and does not establish a general optimum.
+
+### Controlled repeats (2026-12-22; supersedes the single-run comparison)
+
+To improve the comparison, each worker count was run three times, in
+interleaved order. Each run loaded the same 100,000-row PubChem prefix as 20
+transactions of 5,000 rows, truncating all trial tables before every run. The
+runs used a separate `pubchem_loader_trials` database; every one reconciled to
+99,980 molecules plus 20 rejects. COPY and parse/insert are sums across all
+batches, while elapsed is command wall time. The table reports median and
+observed range across the three repetitions; these are small-run results, not
+large-scale throughput estimates.
+
+| Workers | COPY median (range), s | Parse/insert median (range), s | Elapsed median (range), s |
+|---:|---:|---:|---:|
+| 1 | 1.559 (1.485–2.017) | 55.717 (38.476–79.899) | 60.518 (42.204–84.124) |
+| 2 | 1.425 (1.360–1.503) | 60.804 (59.874–76.465) | 33.180 (32.696–41.764) |
+| 3 | 1.755 (1.445–3.763) | 84.671 (77.556–142.474) | 34.610 (31.291–55.625) |
+| 4 | 2.838 (1.839–4.288) | 129.606 (111.473–162.690) | 38.626 (30.609–46.104) |
+
+Two to four workers had overlapping elapsed-time ranges. Parse/insert sums
+increased markedly at three and four workers, consistent with contention, but
+this limited and variable trial cannot identify a reliable optimum. The prior
+single-run result is retained above as history only, not as the worker
+recommendation.
+
+## PubChem 10.2M loader and kill-recovery result (2026-12-22)
+
+The full 10,200,000-record PubChem prefix was loaded as 102 batches of 100,000
+rows each with two workers. `docker kill chem-pg` was issued during batch
+processing. After restarting the container, the ledger showed 2 batches done
+and 100 pending; rerunning the same source and batch size resumed without
+reloading committed batches. Docker Desktop later stopped unexpectedly during
+that resumed run; after Docker was restored, the loader was rerun and completed.
+
+Final reconciliation: **10,199,166 molecule rows + 834 rejects = 10,200,000
+input rows**. The batch ledger contains 102 done batches totaling 10,200,000
+rows and no pending batches. COPY time summed across batches was 26.151 seconds;
+parse/insert time summed across batches was 4,699.774 seconds. Those stage
+totals cover batches 64–102 processed by the final resume command, not the
+entire ingestion. That command took 3,045.326 seconds wall-clock, including the
+input scan and final reconciliation; this excludes the earlier partial attempt
+and Docker restart time.
+
+This loader does not perform canonical-SMILES or InChIKey deduplication.
+
+### Load duration, crash evidence, and scale-rung scope
+
+The measured first-batch-commit to final-batch-commit span was **7,239.072
+seconds (2 h 00 m 39 s)**, including the interruptions and restarts. Exact
+initial CLI start and final CLI end timestamps were not retained, so this is a
+commit-span measure, not a fully instrumented end-to-end CLI duration. Do not
+derive a whole-load rows-per-second figure from it or from the final resume
+command's 3,045.326 seconds: that command processed only batches 64–102.
+
+The loader has 102 batches for 10.2M input records. The 10M-input rung is
+batches 1–100: **9,999,168 molecules + 832 rejects = 10,000,000 inputs**.
+Batches 101–102 add 200,000 inputs: 199,998 molecules and 2 rejects. A
+10M-rung index must be restricted to source
+`pubchem_cid_smiles_10.2m` and `batch_no <= 100`; an unfiltered index would
+include the additional 200k source rows.
+
+Worker-trial data were kept out of the main load database and the eight
+original trial sources were removed there before the scale audit. The
+controlled repeats used a separate temporary database and were verified at
+100,000 rows per run. That temporary database was dropped after recording the
+results; a post-drop database listing returned no matching database, and the
+main loader still contains only the full PubChem source.
+
+Docker Desktop logs around the unexpected interruption reported
+`service command failed: daemon.json is invalid: : signal: bus error (core dumped)`.
+The WSL bootstrap later exited with status 135 (SIGBUS), followed by a failed
+VHDX detach. The host `~/.docker/daemon.json` parsed as valid; the container
+reported `OOMKilled=false`; no PostgreSQL OOM log or relevant Windows
+system/application event was found. The proximate failure is in the
+Docker Desktop/WSL service path, but the underlying trigger is unresolved.
+This is not evidence that the interruption was caused by memory exhaustion or
+that the root cause has been fixed. No large GiST build was started.

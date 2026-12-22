@@ -19,6 +19,7 @@ pgdata/
 /data/bbbp.csv
 /data/chembl_37_chemreps.txt
 /data/chembl_37_chemreps.txt.gz
+/data/pubchem_10.2M.smi.gz
 
 # Editor and operating-system files
 .idea/

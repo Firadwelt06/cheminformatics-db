@@ -21,3 +21,22 @@
 | Archive checksum status | **Verified 2026-12-21.** The local `.txt.gz` SHA-256 matches `data/checksums.txt`; its decompressed content matches the local `.txt` byte-for-byte. |
 
 The checksum manifest is published alongside the [ChEMBL 37 release files](https://ftp.ebi.ac.uk/pub/databases/chembl/ChEMBLdb/releases/chembl_37/checksums.txt). The compressed archive matched its published SHA-256, and its extracted bytes were verified against the local TSV. The local file's modification time is not treated as proof of its acquisition date.
+
+## PubChem CID-SMILES prefix for scale benchmarks
+
+| Field | Value |
+|---|---|
+| Dataset | PubChem CID-SMILES stream prefix |
+| Source | [PubChem Compound Extras](https://ftp.ncbi.nlm.nih.gov/pubchem/Compound/Extras/CID-SMILES.gz) |
+| Local file | [`data/pubchem_10.2M.smi.gz`](data/pubchem_10.2M.smi.gz) |
+| Format | Tab-separated CID and SMILES records |
+| Recorded and verified | 2026-12-22 |
+| Decompressed records | 10,200,000 (verified by fully reading the gzip stream) |
+| Local compressed-file SHA-256 | `5a61556425a4b530f1e6c4813605cb9fe00d5f3ff799b3ab93f289c47038081b` |
+| Scale-rung sampling | Derive the 10k, 100k, 1M, and 10M rungs as the first N records from this same file; the 10M rung uses its first 10,000,000 records. |
+| Sampling bias | This is a prefix of the upstream stream, not a random sample. It inherits the source ordering and should not be treated as representative of all PubChem compounds. |
+
+The gzip stream was read through its end during verification, including its
+integrity trailer. The 200,000 records beyond the 10M rung are present in the
+local file but are not part of that rung. Using prefixes of this one PubChem
+source keeps the data source constant across the scale curve.
