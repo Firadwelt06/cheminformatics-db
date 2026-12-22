@@ -32,11 +32,27 @@ The checksum manifest is published alongside the [ChEMBL 37 release files](https
 | Format | Tab-separated CID and SMILES records |
 | Recorded and verified | 2026-12-22 |
 | Decompressed records | 10,200,000 (verified by fully reading the gzip stream) |
-| Local compressed-file SHA-256 | `5a61556425a4b530f1e6c4813605cb9fe00d5f3ff799b3ab93f289c47038081b` |
+| SHA-256 of streamed gzip output | `5a61556425a4b530f1e6c4813605cb9fe00d5f3ff799b3ab93f289c47038081b` |
 | Scale-rung sampling | Derive the 10k, 100k, 1M, and 10M rungs as the first N records from this same file; the 10M rung uses its first 10,000,000 records. |
 | Sampling bias | This is a prefix of the upstream stream, not a random sample. It inherits the source ordering and should not be treated as representative of all PubChem compounds. |
+| Acquisition date | 2026-12-22 |
+| Local repository status | Not committed; `data/pubchem_10.2M.smi.gz` is ignored by Git. |
+
+The exact Docker command used to stream the prefix was:
+
+```powershell
+docker run --rm -v E:/pubchem:/d alpine sh -c "wget -qO- https://ftp.ncbi.nlm.nih.gov/pubchem/Compound/Extras/CID-SMILES.gz | gunzip | head -n 10200000 | gzip > /d/pubchem_10.2M.smi.gz"
+```
+
+Its output was saved under `E:\pubchem` and then placed at the repository path
+listed above; the data file itself is not committed.
 
 The gzip stream was read through its end during verification, including its
-integrity trailer. The 200,000 records beyond the 10M rung are present in the
-local file but are not part of that rung. Using prefixes of this one PubChem
-source keeps the data source constant across the scale curve.
+integrity trailer. It contains the **first 10,200,000 lines by CID, not a
+random sample**; a full local scan verified 10,200,000 records in strictly
+increasing CID order (first CID 1, last CID 11,802,247). Its compressed-file
+SHA-256 is
+`5a61556425a4b530f1e6c4813605cb9fe00d5f3ff799b3ab93f289c47038081b`.
+The 200,000 records beyond the 10M rung are present in the local file but are
+not part of that rung. Using prefixes of this one PubChem source keeps the data
+source constant across the scale curve.

@@ -61,3 +61,27 @@ The lower end retains the original 5-hour point estimate; the upper end allows
 for greater I/O and memory-pressure costs with `PGDATA` on HDD and
 `maintenance_work_mem` at 64 MB. No 10M build or HDD throughput measurement is
 available, so the build could take longer.
+
+## Corrective dated addendum (2026-12-22; supersedes the HDD storage note)
+
+The current container reports `PGDATA` at `/var/lib/postgresql/data` in the
+`cheminformatics_pgdata` Docker volume, on SSD-backed storage. This supersedes
+the earlier HDD note. The host C: drive was also checked and is a physical
+SSD. The current PostgreSQL settings measured in the running container are:
+
+| Setting | Value |
+|---|---:|
+| `shared_buffers` | 128 MB |
+| `effective_cache_size` | 4 GB |
+| `maintenance_work_mem` | 64 MB |
+| `max_wal_size` | 1 GB |
+| `/dev/shm` | 1.0 GB total |
+
+For the full PubChem scale rung (10.2M input records, 10,199,166 successfully
+parsed molecules), my provisional planning range for the **mol GiST index
+build** remains **5–24 hours**. This is a recommendation for scheduling, not
+a measured duration or confidence interval. The SSD removes the earlier HDD
+assumption, but there is still no multi-million-row index-build measurement
+to narrow the range, and the measured `maintenance_work_mem` is only 64 MB.
+The actual build may fall outside this range. No 10.2M GiST build had started
+when this addendum was recorded.

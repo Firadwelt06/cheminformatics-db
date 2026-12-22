@@ -196,6 +196,37 @@ rejects equal the selected input prefix. A full load defaults to the complete
 same command with the same source, input prefix, and batch size; committed
 batches are skipped and an interrupted batch rolls back.
 
+### Full PubChem load and recovery record
+
+The full load used two workers, 100,000 input rows per batch, and source
+`pubchem_cid_smiles_10.2m`. The loader invocation was:
+
+```powershell
+python scripts\load_pubchem.py --source pubchem_cid_smiles_10.2m --batch-size 100000 --workers 2
+```
+
+During the deliberate kill test, `docker kill chem-pg` stopped the container
+while batches were being processed. After the container was restarted, the
+ledger showed 2 batches done and 100 pending. Rerunning the same loader
+invocation resumed from the pending batches; committed batches were not
+reloaded.
+
+Docker Desktop then stopped unexpectedly during the resumed load. Its logs
+reported `service command failed: daemon.json is invalid: : signal: bus error
+(core dumped)`; the WSL bootstrap later exited with status 135 (SIGBUS), followed
+by a failed VHDX detach. The host `~/.docker/daemon.json` parsed as valid, and
+the container reported `OOMKilled=false`. After Docker Desktop was restored,
+the same loader invocation was run again; the final resume processed batches
+64–102 and completed the source.
+
+Final reconciliation was 10,199,166 molecules plus 834 rejects, totaling
+10,200,000 input records, with all 102 batches done. First committed batch to
+final committed batch spanned 7,239.072 seconds (2 h 00 m 39 s), including the
+interruptions and restarts. The exact initial CLI start and final CLI end times
+were not retained, so this is not a precise end-to-end CLI duration. The
+underlying Docker Desktop/WSL failure trigger remains unknown. The load did not
+perform canonical-SMILES or InChIKey deduplication.
+
 For the 10-million-input-record scale rung, use the first 100 batches of
 `pubchem_cid_smiles_10.2m`; the full source has 102 batches. The 10M rung
 contains 9,999,168 parsed molecules and 832 rejects. If building a scale-rung
