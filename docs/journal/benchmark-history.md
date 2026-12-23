@@ -284,9 +284,47 @@ The five-run 10.2M panel was not retained. A first attempt produced no complete
 panel and was stopped when the laptop needed to shut down. A later attempt
 reached Q1 baseline and indexed executions, but the next substructure execution
 was still active after approximately 44 minutes. The runner was stopped,
-PostgreSQL session 151 was cancelled, and no database activity remained. The
-partial result rows are not benchmark evidence for the full panel and no 10.2M
-panel rows are currently retained.
+PostgreSQL session 151 was cancelled, and no database activity remained.
+
+Labelled only as one query, one run, n=1, the recorded Q1 baseline was
+779,599.714 ms and the indexed variant was 2,451,296.256 ms. These are
+censored observations, not a retained benchmark timing pair or a complete
+panel. The `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` plans were not retained,
+so the indexed execution's slower result is not explained here. The 4 GB
+mol GiST and 5 GB shared-buffer setting are not enough, by themselves, to
+attribute it to index size or heap/working-memory behavior.
+
+### Storage audit
+
+Worker-trial molecules and batches were absent from `pubchem_loader`:
+zero trial molecules and zero trial batches matched their source pattern.
+The 10.2M scale table and all smaller rungs were CTAS-derived from
+`pubchem_cid_smiles_10.2m`, not from trial rows. No `VACUUM FULL` rewrite
+of the scale rungs was needed to remove trial rows. The scale rungs have no
+primary key or `(source, source_id)` unique index.
+
+| Rung | Molecules | Heap bytes | Heap bytes/molecule | Total bytes | Total bytes/molecule | Mol GiST bytes | Fingerprint GiST bytes | TOAST bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10k | 10,000 | 4,210,688 | 421.07 | 10,117,120 | 1,011.71 | 4,415,488 | 1,449,984 | 0 |
+| 100k | 100,000 | 40,927,232 | 409.27 | 99,459,072 | 994.59 | 44,244,992 | 14,221,312 | 8,192 |
+| 1m | 1,000,000 | 459,816,960 | 459.82 | 1,023,590,400 | 1,023.59 | 431,210,496 | 132,390,912 | 8,192 |
+| 10.2m | 10,199,166 | 5,361,278,976 | 525.66 | 10,982,703,104 | 1,076.84 | 4,303,183,872 | 1,316,667,392 | 49,152 |
+
+Heap and total bytes per molecule rise at the 10.2M rung rather than remaining
+flat; this is a storage finding requiring repeat or structural analysis before
+attribution.
+
+The original `PREDICTIONS_week3.md` was pre-registered in commit
+`021fd9450c16adeed7d12fa71f1871954ef47264` on 2026-12-19. The HDD addendum was
+committed as `d5fbadec33b922ee45d37f588de0d5dcf91c7eac` on 2026-12-21. The
+corrective SSD addendum was committed as
+`77a5d88e6e69cf14930df41a6aaa044099330cea` on 2026-12-22, before the 10.2M
+GiST builds. The original mol GiST prediction was about 4.3 GB (3–7 GB
+range); the actual 4,303,183,872-byte index was within it. The original
+fingerprint prediction was about 1.4 GB (1–3 GB range); the actual
+1,316,667,392-byte index was within it. The mol build time of 2:48:55.322 was
+below the later 5–24-hour planning range. The fingerprint build time was
+20:39.806; no pre-registered fingerprint build-time estimate existed.
 
 The Docker Desktop API HTTP 500 and SIGBUS/WSL interruption remain unresolved.
 Docker and PostgreSQL subsequently started again, but that recovery is not

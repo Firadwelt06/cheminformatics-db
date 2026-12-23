@@ -257,11 +257,27 @@ times for the smaller rungs are not available and are not inferred here.
 
 The 10k, 100k, and 1m query panels each retain 140 rows (14 queries x
 baseline/indexed variants x five repetitions). The 10.2M panel does not yet
-have five retained repetitions: a five-run attempt was stopped because
-individual substructure executions can take tens of minutes or longer, and a
-later host restart changed PostgreSQL statistics. Both Docker Desktop/API
-500 and SIGBUS/WSL interruptions remain unresolved; Docker and PostgreSQL
-recovered, but no claim is made that the root host failure is fixed.
+have five retained repetitions. The partial Q1 result is censored, not a
+timing panel: baseline took 779.599714 seconds and indexed took 2451.296256
+seconds, each as one execution for n=1. The next substructure execution ran
+past 44 minutes before the runner was stopped. No `EXPLAIN` plan was retained
+for a defensible indexed-slower explanation. Both Docker Desktop/API 500 and
+SIGBUS/WSL interruptions remain unresolved; Docker and PostgreSQL recovered,
+but no claim is made that the root host failure is fixed.
+
+Storage measurements were taken with `pg_relation_size` and
+`pg_total_relation_size`. The scale rungs were CTAS-created only from
+`pubchem_cid_smiles_10.2m`; zero worker-trial molecules and zero trial batches
+remain in `pubchem_loader`, so their rows are not included in the 10.2M
+CTAS-derived rungs. The scale rungs have no primary-key or `(source,
+source_id)` index; source and source_id exist only in the loader table.
+
+| Rung | Molecules | Heap B | Heap B/molecule | Total B | Total B/molecule | Mol GiST B | Fingerprint GiST B | TOAST B |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10k | 10,000 | 4,210,688 | 421.07 | 10,117,120 | 1,011.71 | 4,415,488 | 1,449,984 | 0 |
+| 100k | 100,000 | 40,927,232 | 409.27 | 99,459,072 | 994.59 | 44,244,992 | 14,221,312 | 8,192 |
+| 1m | 1,000,000 | 459,816,960 | 459.82 | 1,023,590,400 | 1,023.59 | 431,210,496 | 132,390,912 | 8,192 |
+| 10.2m | 10,199,166 | 5,361,278,976 | 525.66 | 10,982,703,104 | 1,076.84 | 4,303,183,872 | 1,316,667,392 | 49,152 |
 
 The benchmark runner uses `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`, randomized
 baseline/indexed variant order, and JSON plan retention in
