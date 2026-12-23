@@ -243,3 +243,53 @@ system/application event was found. The proximate failure is in the
 Docker Desktop/WSL service path, but the underlying trigger is unresolved.
 This is not evidence that the interruption was caused by memory exhaustion or
 that the root cause has been fixed. No large GiST build was started.
+
+## PubChem 10.2M scale benchmark audit (2026-12-23)
+
+The 10.2M rung means 10,200,000 input records in the loader source, but the
+scale table contains 10,199,166 parsed molecules. The exact scale-table counts
+were 10,000, 100,000, 1,000,000, and 10,199,166 rows. Join checks confirmed
+the 10k, 100k, and 1m rungs are nested prefixes of the 10.2M table.
+
+Both existing full-rung GiST indexes were rechecked and were valid and ready:
+
+| Index | Size | Wall-clock build time |
+|---|---:|---:|
+| `molecules_10_2m_mol_gist` | 4,104 MB | 2:48:55.322 |
+| `molecules_10_2m_fingerprint_gist` | 1,256 MB | 20:39.806 |
+
+The full-rung molecule and fingerprint indexes were built sequentially with
+PostgreSQL `\timing` enabled. Small-rung index build times are not recorded
+historically and are therefore not claimed here.
+
+The benchmark query method was the runner
+`scripts\benchmark_pubchem_scale.py`, using 14 Week 1-2 catalog queries:
+eight substructure and six similarity queries. It ran randomized
+`baseline`/`indexed` variant order for five repetitions and stored
+`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` plans in
+`pubchem_scale.query_plans`. Baseline runs disabled index scans and bitmap
+scans; indexed runs enabled both. The existing small-rung panels each contain
+140 rows: 14 queries x 2 variants x 5 repetitions.
+
+Docker Desktop and `chem-pg` were rechecked as running, C: had more than 15 GiB
+free, and both full-rung indexes remained valid and ready. The container
+restarted while the laptop was off, so PostgreSQL statistics were rebuilt;
+`ANALYZE pubchem_scale.molecules_10_2m` completed with
+10,183,114 estimated live tuples and `last_analyze =
+2026-12-23 18:06:42.134714+00`. The earlier 12:26:56.500091+00 analysis
+recorded 10,192,975 estimated live tuples before that restart. These are planner
+estimates, not exact counts.
+
+The five-run 10.2M panel was not retained. A first attempt produced no complete
+panel and was stopped when the laptop needed to shut down. A later attempt
+reached Q1 baseline and indexed executions, but the next substructure execution
+was still active after approximately 44 minutes. The runner was stopped,
+PostgreSQL session 151 was cancelled, and no database activity remained. The
+partial result rows are not benchmark evidence for the full panel and no 10.2M
+panel rows are currently retained.
+
+The Docker Desktop API HTTP 500 and SIGBUS/WSL interruption remain unresolved.
+Docker and PostgreSQL subsequently started again, but that recovery is not
+claimed to prove the underlying host failure is fixed. The 10.2M panel was
+skipped as a blocker rather than rerun because one baseline-plus-indexed query
+pair can take at least tens of minutes and may take much longer.

@@ -242,6 +242,33 @@ This is the intended target definition, not an instruction that the index has
 already been built. Canonical-SMILES and InChIKey deduplication are separate
 work and have not been performed.
 
+## PubChem scale benchmark status (2026-12-23)
+
+The 10.2M scale rung represents 10,200,000 loader input records. It contains
+10,199,166 parsed molecules in `pubchem_scale.molecules_10_2m`, plus 834
+rejects in the full loader source. The exact small-rung counts are 10,000,
+100,000, and 1,000,000 rows; join checks confirmed that these rungs are nested
+prefixes of the full table.
+
+The existing full-rung molecule GiST index is 4,104 MB and completed in
+2:48:55.322. The existing fingerprint GiST index is 1,256 MB and completed in
+20:39.806. Both indexes were rechecked as valid and ready. Historical build
+times for the smaller rungs are not available and are not inferred here.
+
+The 10k, 100k, and 1m query panels each retain 140 rows (14 queries x
+baseline/indexed variants x five repetitions). The 10.2M panel does not yet
+have five retained repetitions: a five-run attempt was stopped because
+individual substructure executions can take tens of minutes or longer, and a
+later host restart changed PostgreSQL statistics. Both Docker Desktop/API
+500 and SIGBUS/WSL interruptions remain unresolved; Docker and PostgreSQL
+recovered, but no claim is made that the root host failure is fixed.
+
+The benchmark runner uses `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`, randomized
+baseline/indexed variant order, and JSON plan retention in
+`pubchem_scale.query_plans`. It does not rebuild either full-rung index.
+This is a documented timing blocker for issue #23, not a successful 10.2M
+benchmark result.
+
 ## License and data
 
 The repository's code and documentation are licensed under the [MIT License](LICENSE).
