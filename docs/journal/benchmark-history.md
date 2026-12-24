@@ -331,3 +331,76 @@ Docker and PostgreSQL subsequently started again, but that recovery is not
 claimed to prove the underlying host failure is fixed. The 10.2M panel was
 skipped as a blocker rather than rerun because one baseline-plus-indexed query
 pair can take at least tens of minutes and may take much longer.
+
+## Open-loop review (2026-12-24)
+
+### S8 top-node buffers
+
+The 1M-rung `S8` plans are saved in `pubchem_scale.query_plans`. The harness
+stores the top-plan node in `bench.run_results.shared_hit/shared_read`, so
+parent-inclusive top-node values should be compared directly with those fields.
+The scale runner does not store planning time as a separate column, but it is
+available in each retained JSON plan.
+
+| S8 1M variant | Execution median ms | Execution range ms | Planning median ms | Top shared-hit median | Top shared-read median |
+|---|---:|---:|---:|---:|---:|
+| Baseline | 939.476 | 823.326–1,391.222 | 5.988 | 9,217 | 47,028 |
+| Indexed | 10.194 | 8.266–34.595 | 4.269 | 655 | 13 |
+
+The top `Limit` node already includes child activity for these plans, so child
+blocks must not be added to it. Planning time was 5.988 ms for baseline and
+4.269 ms for indexed on their medians. These are 1M-rung JSON-plan observations,
+not a complete 10.2M S8 panel.
+
+### Prepared fingerprint planning issue
+
+The prepared fingerprint query is a separate planning-time issue:
+
+```sql
+PREPARE fp_q(text) AS
+SELECT source_id
+FROM pubchem_scale.molecules_1m
+ORDER BY fingerprint <%> morganbv_fp(mol_from_smiles($1))
+LIMIT 10;
+```
+
+PostgreSQL 15.20 did not accept the RDKit `cstring` parameter cleanly in this
+`PREPARE` form; it reported indeterminate datatype through
+`mol_from_smiles`. Direct non-prepared fingerprint queries remain valid. A
+follow-up should record `plan_cache_mode` values using
+`auto`, `force_generic_plan`, and `force_custom_plan`, and repeat with a known
+BFP parameter or precomputed fingerprint without conflating it with the
+SMILES/cstring conversion. This remains an open issue, not a measured generic
+versus custom plan result.
+
+## Public-post outline: “I predicted my database at 10M molecules. Here's what I got wrong.”
+
+- **Mol GiST prediction:** about 4.3 GB (3–7 GB range). Result: 4,303,183,872
+  bytes (4.01 GiB), within the range.
+- **Fingerprint GiST prediction:** about 1.4 GB (1–3 GB range). Result:
+  1,316,667,392 bytes (1.23 GiB), within the range.
+- **Mol build time:** original 5-hour point estimate; 5–24-hour SSD planning
+  range in the dated addendum. Result: 2:48:55.322, below the range.
+- **Fingerprint build time:** no pre-registered build-time prediction. Result:
+  20:39.806.
+- **Storage:** heap and total bytes per molecule rose at 10.2M:
+  525.66 heap bytes/molecule and 1,076.84 total bytes/molecule, versus
+  421.07 and 1,011.71 at 10k. This may be real scale structure or table/layout
+  noise; it needs attribution.
+- **Worker trial:** only 100k rows, 20,000-row molecule batches, and three
+  controlled repetitions; a small thin trial, not a reliable worker optimum.
+- **Trial-row caution:** worker-trial sources were removed and the trial
+  database was dropped; the scale rungs came from CTAS of the full PubChem
+  source. No trial rows were almost indexed in the final rungs.
+- **Docker:** Docker Desktop returned API HTTP 500, later stopped, and SIGBUS/
+  WSL evidence showed a service failure. Docker was recovered and the container
+  restarted, but the host-root cause is unresolved.
+- **Incomplete evidence:** the 10.2M five-run query panel was not retained;
+  the next substructure query ran past 44 minutes. Q1 has only censored n=1
+  observations, not a five-run result. No 10.2M `EXPLAIN` is available to
+  explain why indexed Q1 was slower in that sample.
+- **1M build scaling:** 1M build time and setup are not preserved and cannot
+  be used to check 10.2M scaling. 1M index sizes are measured, not build times.
+- **What remains:** overnight 10.2M benchmark with statement timeout, repeated
+  1M build measurements, fuller worker trials, and the generic/custom
+  fingerprint plan-cache test.
