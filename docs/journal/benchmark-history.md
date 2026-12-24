@@ -280,6 +280,13 @@ restarted while the laptop was off, so PostgreSQL statistics were rebuilt;
 recorded 10,192,975 estimated live tuples before that restart. These are planner
 estimates, not exact counts.
 
+The settings that applied to the actual 10.2M index builds were
+`shared_buffers=128MB`, `effective_cache_size=4GB`,
+`maintenance_work_mem=64MB`, WSL memory `5GB`, and WSL swap `2GB`.
+The earlier runtime snapshot of `163848 kB` shared buffers and
+`5242888 kB` effective cache size was measured before the current build
+settings and is not described as the build-run setting.
+
 The five-run 10.2M panel was not retained. A first attempt produced no complete
 panel and was stopped when the laptop needed to shut down. A later attempt
 reached Q1 baseline and indexed executions, but the next substructure execution
@@ -291,7 +298,7 @@ Labelled only as one query, one run, n=1, the recorded Q1 baseline was
 censored observations, not a retained benchmark timing pair or a complete
 panel. The `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` plans were not retained,
 so the indexed execution's slower result is not explained here. The 4 GB
-mol GiST and 5 GB shared-buffer setting are not enough, by themselves, to
+mol GiST and WSL/effective-cache-memory context are not enough, by themselves, to
 attribute it to index size or heap/working-memory behavior.
 
 ### Storage audit
@@ -308,7 +315,7 @@ primary key or `(source, source_id)` unique index.
 | 10k | 10,000 | 4,210,688 | 421.07 | 10,117,120 | 1,011.71 | 4,415,488 | 1,449,984 | 0 |
 | 100k | 100,000 | 40,927,232 | 409.27 | 99,459,072 | 994.59 | 44,244,992 | 14,221,312 | 8,192 |
 | 1m | 1,000,000 | 459,816,960 | 459.82 | 1,023,590,400 | 1,023.59 | 431,210,496 | 132,390,912 | 8,192 |
-| 10.2m | 10,199,166 | 5,361,278,976 | 525.66 | 10,982,703,104 | 1,076.84 | 4,303,183,872 | 1,316,667,392 | 49,152 |
+| 10.2m | 10,199,166 | 5,361,278,976 (4.99 GiB) | 525.66 | 10,982,703,104 | 1,076.84 | 4,303,183,872 | 1,316,667,392 | 49,152 |
 
 Heap and total bytes per molecule rise at the 10.2M rung rather than remaining
 flat; this is a storage finding requiring repeat or structural analysis before
@@ -320,7 +327,8 @@ committed as `d5fbadec33b922ee45d37f588de0d5dcf91c7eac` on 2026-12-21. The
 corrective SSD addendum was committed as
 `77a5d88e6e69cf14930df41a6aaa044099330cea` on 2026-12-22, before the 10.2M
 GiST builds. The original mol GiST prediction was about 4.3 GB (3–7 GB
-range); the actual 4,303,183,872-byte index was within it. The original
+range); the actual 4,303,183,872-byte index is almost exactly 4.303 decimal GB,
+and was within the range. The original
 fingerprint prediction was about 1.4 GB (1–3 GB range); the actual
 1,316,667,392-byte index was within it. The mol build time of 2:48:55.322 was
 below the later 5–24-hour planning range. The fingerprint build time was
@@ -376,7 +384,7 @@ versus custom plan result.
 ## Public-post outline: “I predicted my database at 10M molecules. Here's what I got wrong.”
 
 - **Mol GiST prediction:** about 4.3 GB (3–7 GB range). Result: 4,303,183,872
-  bytes (4.01 GiB), within the range.
+  bytes, almost exactly 4.303 decimal GB (4.01 GiB), within the range.
 - **Fingerprint GiST prediction:** about 1.4 GB (1–3 GB range). Result:
   1,316,667,392 bytes (1.23 GiB), within the range.
 - **Mol build time:** original 5-hour point estimate; 5–24-hour SSD planning
@@ -387,8 +395,10 @@ versus custom plan result.
   525.66 heap bytes/molecule and 1,076.84 total bytes/molecule, versus
   421.07 and 1,011.71 at 10k. This may be real scale structure or table/layout
   noise; it needs attribution.
-- **Worker trial:** only 100k rows, 20,000-row molecule batches, and three
-  controlled repetitions; a small thin trial, not a reliable worker optimum.
+- **Heap:** the 10.2M heap was 5,361,278,976 bytes, or 4.99 GiB.
+- **Worker trial:** only 100k rows, with 20 transactions of 5,000 rows for
+  each controlled repetition, and three repetitions; a small thin trial, not
+  a reliable worker optimum.
 - **Trial-row caution:** worker-trial sources were removed and the trial
   database was dropped; the scale rungs came from CTAS of the full PubChem
   source. No trial rows were almost indexed in the final rungs.
