@@ -291,3 +291,40 @@ The repository's code and documentation are licensed under the [MIT License](LIC
 That license does not apply to the BBBP CSV: the upstream artifact's license
 is unknown, so the file is downloaded locally and excluded from Git. Consult
 the upstream dataset and paper for source-specific citation and reuse terms.
+
+## ChEMBL assay metadata (2026-12-24)
+
+ChEMBL 37 release 37's 1.9-GiB PostgreSQL archive was downloaded to
+`E:\chembl\chembl_37_postgresql.tar.gz`, SHA-256
+`d5fb08a6c9bf6cf7319dbdf74bdb5a7d4ce767aace670250ba1435cab4d58c58`,
+and matches the upstream checksum. `pg_restore -l` reported 1,008 archive
+entries. The selected tables were restored into a separate
+`chembl_37_assays` database.
+
+Restored rows:
+
+| Table | Rows |
+|---|---:|
+| `molecule_dictionary` | 2,921,148 |
+| `compound_structures` | 2,897,819 |
+| `activities` | 24,527,044 |
+| `assays` | 1,970,438 |
+| `docs` | 101,100 |
+| `target_dictionary` | 18,552 |
+
+The molecule-to-assay join was bounded to one molecule and 100 output rows:
+
+```sql
+SELECT m.chembl_id, m.pref_name, a.assay_id, x.chembl_id,
+       a.standard_type, a.standard_value, a.standard_units
+FROM molecule_dictionary m
+JOIN activities a ON a.molregno = m.molregno
+JOIN assays x ON x.assay_id = a.assay_id
+WHERE m.chembl_id = 'CHEMBL25'
+LIMIT 100;
+```
+
+PostgreSQL 15.20 returned 100 actual rows. The `EXPLAIN (ANALYZE, BUFFERS,
+FORMAT JSON)` plan was retained in `assay_join_plans` and recorded
+186,992.127 ms execution time. The plan root was `Limit`; it reported 622,399
+shared-read blocks and 182 shared-hit blocks.
