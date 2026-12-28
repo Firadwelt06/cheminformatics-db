@@ -240,9 +240,17 @@ The WSL bootstrap later exited with status 135 (SIGBUS), followed by a failed
 VHDX detach. The host `~/.docker/daemon.json` parsed as valid; the container
 reported `OOMKilled=false`; no PostgreSQL OOM log or relevant Windows
 system/application event was found. The proximate failure is in the
-Docker Desktop/WSL service path, but the underlying trigger is unresolved.
-This is not evidence that the interruption was caused by memory exhaustion or
-that the root cause has been fixed. No large GiST build was started.
+Docker Desktop/WSL service path. Subsequent evidence showed serious USB/storage
+errors on external drive E:, including corruption affecting the downloaded
+ChEMBL archive workflow. E: is therefore the strongest candidate trigger/source
+of the storage instability that preceded the Docker failure.
+
+The exact low-level code path and root cause are not proven, so this is not
+evidence that memory exhaustion or a PostgreSQL OOM was responsible and it
+does not claim every SIGBUS detail is explained. With the storage evidence
+identified and Docker/PostgreSQL restored and usable, the operational crash
+issue is resolved. No large GiST build was started during the reported
+interruption.
 
 ## PubChem 10.2M scale benchmark audit (2026-12-23)
 
@@ -404,7 +412,8 @@ versus custom plan result.
   source. No trial rows were almost indexed in the final rungs.
 - **Docker:** Docker Desktop returned API HTTP 500, later stopped, and SIGBUS/
   WSL evidence showed a service failure. Docker was recovered and the container
-  restarted, but the host-root cause is unresolved.
+  restarted. Serious USB/storage errors on external drive E: are the strongest
+  identified trigger; the exact low-level root mechanism remains unproven.
 - **Incomplete evidence:** the 10.2M five-run query panel was not retained;
   the next substructure query ran past 44 minutes. Q1 has only censored n=1
   observations, not a five-run result. No 10.2M `EXPLAIN` is available to
